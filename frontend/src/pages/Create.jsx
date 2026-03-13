@@ -16,14 +16,15 @@ function Create() {
 
     // --- 캐릭터 설정 폼 상태 ---
     const [form, setForm] = useState({
-        name: '',                // 이름 (필수)
-        personality: '',         // 성격
-        backstory: '',           // 과거/배경
-        appearance: '',          // 외모
-        speech_style: '',        // 말투
-        user_relationship: '',        // 사용자와의 관계
-        system_prompt: '',       // 추가 자유 지침
-        example_dialogue: '',    // 예시 대화 (Few-shot)
+        name: '',
+        personality: '',
+        backstory: '',
+        appearance: '',
+        speech_style: '',
+        user_relationship: '',
+        system_prompt: '',
+        example_dialogue: '',
+        opening_message: '',    // [NEW] 대화 시작 시 캐릭터가 먼저 보내는 메시지
     });
 
     // --- 입력값 변경 핸들러 ---
@@ -110,6 +111,13 @@ function Create() {
             type: 'textarea',
             placeholder: `예:\n사용자: 오늘 힘들었어...\n캐릭터: *나는 녀석의 축 처진 어깨를 바라보며 가슴 한구석이 묵직해지는 것을 느꼈다.*\n\n"뭐야. 무슨 일 있었어."\n\n*차갑게 내뱉었지만, 내 시선은 녀석의 얼굴에서 떠나지 못했다.*`,
             help: 'AI가 이 말투와 스타일을 학습합니다. 서사(*이탤릭*)와 대사를 섞어 적어주세요.',
+        },
+        {
+            key: 'opening_message',
+            label: '오프닝 메시지 (첫 대화)',
+            type: 'textarea',
+            placeholder: `예:\n*마카오의 좁은 골목, 가로등 불빛이 흔들린다. 멀찍이서 걸어오는 발소리가 점점 가까워진다.*\n\n"늦었군."`,
+            help: '대화방이 시작될 때 캐릭터가 먼저 보내는 첫 메시지입니다. 비워두면 유저가 먼저 말을 시작합니다.',
         },
     ];
 

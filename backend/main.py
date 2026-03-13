@@ -1,43 +1,34 @@
 # ============================================================================
-# main.py - FastAPI 메인 서버 (API 엔드포인트 정의)
-# ============================================================================
-# 프론트엔드와 백엔드를 연결하는 "교환원" 역할을 합니다.
-# 프론트엔드가 HTTP 요청을 보내면, 이 파일의 함수가 실행되어
-# DB에서 데이터를 꺼내오거나, AI에게 답변을 요청하거나, 결과를 돌려줍니다.
+# main.py - FastAPI 메인 서버 v2 (3-Tier 메모리 + UserPersona + Async)
 # ============================================================================
 
-from fastapi import FastAPI, Depends, HTTPException
+from fastapi import FastAPI, Depends, HTTPException, BackgroundTasks
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.orm import Session
 
 import models, schemas
 from database import SessionLocal, engine
-from chat_engine import ChatEngine
+from chat_engine import ChatEngine, SUMMARY_CHUNK_TURNS
 
 # ============================================================================
 # 1. 앱 초기화
 # ============================================================================
 
-# DB 테이블 생성 (없으면 새로 만듦)
 models.Base.metadata.create_all(bind=engine)
 
-# FastAPI 앱 인스턴스
-app = FastAPI(title="Zeta AI Research Platform")
+app = FastAPI(title="Zeta AI Research Platform v2")
 
-# CORS 설정 (프론트엔드에서 백엔드에 접근할 수 있게 허용)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],       # 모든 출처 허용 (개발용, 배포 시 제한 필요)
+    allow_origins=["*"],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-# ChatEngine 인스턴스 (LLM 추론 담당)
 chat_engine = ChatEngine()
 
-# DB 세션 의존성 주입 함수
-# FastAPI의 Depends()에 넣으면, 매 요청마다 DB 세션을 자동으로 열고 닫아줍니다.
+
 def get_db():
     db = SessionLocal()
     try:
@@ -47,76 +38,179 @@ def get_db():
 
 
 # ============================================================================
-# 2. 캐릭터 정보 → 시스템 프롬프트 조립 함수
+# 2. 시스템 프롬프트 조립 함수 (assistant + user persona)
 # ============================================================================
-# [핵심] Character 테이블의 개별 필드들을 하나의 구조화된 프롬프트로 조립합니다.
-# 이 함수가 있어야, 사용자가 캐릭터 생성 시 입력한 성격/과거/관계 등이
-# 실제 AI 대화에 반영됩니다.
-#
-# 조립 결과 예시:
-# ```
-# # 캐릭터: 주태정
-# ## 성격
-# 냉철하고 카리스마 있는 카지노 사장. 하지만 성민 앞에서는...
-# ## 과거/배경
-# 마카오 최대 카지노 그룹의 젊은 사장...
-# ## 외모
-# 검은 정장, 날카로운 눈매, 시가를 자주 피움...
-# ## 말투
-# 낮고 굵은 목소리, "아가", "녀석" 같은 호칭...
-# ## 사용자와의 관계
-# 카지노 딜러로 고용한 21살 청년 성민을 보호하고 싶어함...
-# ```
-# ============================================================================
-def build_system_prompt(character: models.Character) -> str:
+
+def build_system_prompt(
+    character: models.Character,
+    user_persona: models.UserPersona = None,
+) -> str:
     """
-    Character 모델의 개별 필드들을 하나의 시스템 프롬프트로 조립합니다.
-    None인 필드는 자동으로 건너뜁니다.
+    1) assistant 캐릭터 설정
+    2) user 페르소나 설정 (있으면 추가)
+    을 하나의 시스템 프롬프트로 조립.
     """
     sections = []
 
-    # 캐릭터 이름 (항상 포함)
-    sections.append(f"# 캐릭터: {character.name}")
-
-    # 각 필드를 섹션으로 추가 (값이 있는 것만)
+    # --- Assistant 캐릭터 ---
+    sections.append(f"# 당신 (캐릭터): {character.name}")
     field_map = [
-        ("personality", "## 성격"),
-        ("backstory", "## 과거/배경"),
-        ("appearance", "## 외모"),
-        ("speech_style", "## 말투"),
-        ("user_relationship", "## 사용자와의 관계"),
+        ("personality",      "## 성격"),
+        ("backstory",        "## 과거/배경"),
+        ("appearance",       "## 외모"),
+        ("speech_style",     "## 말투"),
+        ("user_relationship","## 상대방과의 관계"),
     ]
-
-    for field_name, section_title in field_map:
+    for field_name, title in field_map:
         value = getattr(character, field_name, None)
         if value and value.strip():
-            sections.append(f"{section_title}\n{value.strip()}")
-
-    # 자유 형식 추가 지침 (있으면)
+            sections.append(f"{title}\n{value.strip()}")
     if character.system_prompt and character.system_prompt.strip():
         sections.append(f"## 추가 설정\n{character.system_prompt.strip()}")
+
+    # --- User 페르소나 (있을 때만) ---
+    if user_persona:
+        sections.append(f"# 상대방 (당신이 대화하는 사람): {user_persona.name}")
+        user_field_map = [
+            ("personality",  "## 상대방 성격"),
+            ("backstory",    "## 상대방 배경/과거"),
+            ("appearance",   "## 상대방 외모"),
+            ("speech_style", "## 상대방 말투"),
+        ]
+        for field_name, title in user_field_map:
+            value = getattr(user_persona, field_name, None)
+            if value and value.strip():
+                sections.append(f"{title}\n{value.strip()}")
 
     return "\n\n".join(sections)
 
 
 # ============================================================================
-# 3. API 엔드포인트 - 캐릭터 관리
+# 3. 백그라운드: 비동기 요약 트리거
 # ============================================================================
 
-# --- 캐릭터 목록 조회 ---
+async def maybe_summarize(session_id: int):
+    """
+    응답 반환 후 백그라운드에서 실행.
+    미요약 메시지 토큰이 임계값 초과 시, 가장 오래된 10턴을 요약 → DB 저장.
+    """
+    db = SessionLocal()
+    try:
+        # 마지막 요약이 커버한 message_id 찾기
+        last_summary = (
+            db.query(models.ConversationSummary)
+            .filter_by(session_id=session_id)
+            .order_by(models.ConversationSummary.to_message_id.desc())
+            .first()
+        )
+        last_covered_id = last_summary.to_message_id if last_summary else 0
+
+        # 아직 요약되지 않은 메시지
+        unsummarized = (
+            db.query(models.Message)
+            .filter(
+                models.Message.session_id == session_id,
+                models.Message.id > last_covered_id,
+            )
+            .order_by(models.Message.id)
+            .all()
+        )
+
+        if not chat_engine.needs_summarization(unsummarized):
+            return
+
+        # 가장 오래된 SUMMARY_CHUNK_TURNS*2 개 메시지를 요약 대상으로
+        chunk = unsummarized[: SUMMARY_CHUNK_TURNS * 2]
+
+        # 세션 → 캐릭터/페르소나 이름 조회
+        session = db.query(models.ChatSession).filter_by(id=session_id).first()
+        assistant_name = session.character.name if session and session.character else "캐릭터"
+        user_name = session.user_persona.name if session and session.user_persona else "사용자"
+
+        # 대화 텍스트 조립
+        conv_text = "\n".join(
+            f"{'상대방' if m.role == 'user' else assistant_name}: {m.content}"
+            for m in chunk
+        )
+
+        # LLM 요약 호출
+        summary_text = await chat_engine.summarize(conv_text, assistant_name, user_name)
+        if not summary_text:
+            return
+
+        # DB 저장
+        db_summary = models.ConversationSummary(
+            session_id=session_id,
+            summary_text=summary_text,
+            from_message_id=chunk[0].id,
+            to_message_id=chunk[-1].id,
+            turn_count=len(chunk) // 2,
+        )
+        db.add(db_summary)
+        db.commit()
+        print(f"[Summarizer] Session {session_id}: summarized {len(chunk)} msgs → turn {db_summary.turn_count}")
+
+    except Exception as e:
+        print(f"[Summarizer] Error: {e}")
+    finally:
+        db.close()
+
+
+# ============================================================================
+# 4. UserPersona CRUD 엔드포인트 [NEW]
+# ============================================================================
+
+@app.get("/personas/", response_model=list[schemas.UserPersona])
+def read_personas(skip: int = 0, limit: int = 100, db: Session = Depends(get_db)):
+    """등록된 유저 페르소나 목록 반환"""
+    return db.query(models.UserPersona).offset(skip).limit(limit).all()
+
+
+@app.post("/personas/", response_model=schemas.UserPersona)
+def create_persona(persona: schemas.UserPersonaCreate, db: Session = Depends(get_db)):
+    """새 유저 페르소나 생성"""
+    db_persona = models.UserPersona(
+        name=persona.name,
+        personality=persona.personality,
+        backstory=persona.backstory,
+        appearance=persona.appearance,
+        speech_style=persona.speech_style,
+    )
+    db.add(db_persona)
+    db.commit()
+    db.refresh(db_persona)
+    return db_persona
+
+
+@app.get("/personas/{persona_id}", response_model=schemas.UserPersona)
+def read_persona(persona_id: int, db: Session = Depends(get_db)):
+    persona = db.query(models.UserPersona).filter(models.UserPersona.id == persona_id).first()
+    if not persona:
+        raise HTTPException(status_code=404, detail="Persona not found")
+    return persona
+
+
+@app.delete("/personas/{persona_id}")
+def delete_persona(persona_id: int, db: Session = Depends(get_db)):
+    persona = db.query(models.UserPersona).filter(models.UserPersona.id == persona_id).first()
+    if not persona:
+        raise HTTPException(status_code=404, detail="Persona not found")
+    db.delete(persona)
+    db.commit()
+    return {"status": "deleted", "persona_id": persona_id}
+
+
+# ============================================================================
+# 5. Character CRUD 엔드포인트
+# ============================================================================
+
 @app.get("/characters/", response_model=list[schemas.Character])
 def read_characters(skip: int = 0, limit: int = 100, db: Session = Depends(get_db)):
-    """등록된 캐릭터 전체 목록을 반환합니다."""
-    characters = db.query(models.Character).offset(skip).limit(limit).all()
-    return characters
+    return db.query(models.Character).offset(skip).limit(limit).all()
 
-# --- 캐릭터 생성 ---
+
 @app.post("/characters/", response_model=schemas.Character)
 def create_character(character: schemas.CharacterCreate, db: Session = Depends(get_db)):
-    """
-    새 캐릭터를 생성합니다.
-    프론트엔드의 Create 페이지에서 호출됩니다.
-    """
     db_character = models.Character(
         name=character.name,
         personality=character.personality,
@@ -126,16 +220,16 @@ def create_character(character: schemas.CharacterCreate, db: Session = Depends(g
         user_relationship=character.user_relationship,
         system_prompt=character.system_prompt,
         example_dialogue=character.example_dialogue,
+        opening_message=character.opening_message,   # [NEW]
     )
     db.add(db_character)
     db.commit()
     db.refresh(db_character)
     return db_character
 
-# --- 캐릭터 상세 조회 ---
+
 @app.get("/characters/{character_id}", response_model=schemas.Character)
 def read_character(character_id: int, db: Session = Depends(get_db)):
-    """특정 캐릭터의 상세 정보를 반환합니다."""
     character = db.query(models.Character).filter(models.Character.id == character_id).first()
     if not character:
         raise HTTPException(status_code=404, detail="Character not found")
@@ -143,41 +237,53 @@ def read_character(character_id: int, db: Session = Depends(get_db)):
 
 
 # ============================================================================
-# 4. API 엔드포인트 - 채팅방 관리
+# 6. ChatSession 엔드포인트
 # ============================================================================
 
-# --- 채팅방 생성 ---
 @app.post("/chats/", response_model=schemas.ChatSession)
 def create_chat_session(session: schemas.ChatSessionCreate, db: Session = Depends(get_db)):
-    """특정 캐릭터와의 새 대화방을 생성합니다."""
-    # 캐릭터 존재 확인
     character = db.query(models.Character).filter(models.Character.id == session.character_id).first()
     if not character:
         raise HTTPException(status_code=404, detail="Character not found")
 
+    # 유저 페르소나 존재 확인 (선택사항)
+    if session.user_persona_id:
+        persona = db.query(models.UserPersona).filter(models.UserPersona.id == session.user_persona_id).first()
+        if not persona:
+            raise HTTPException(status_code=404, detail="UserPersona not found")
+
     db_session = models.ChatSession(
         character_id=session.character_id,
         session_name=session.session_name,
+        user_persona_id=session.user_persona_id,
     )
     db.add(db_session)
     db.commit()
     db.refresh(db_session)
+
+    # [NEW] 오프닝 메시지: 캐릭터에 설정된 경우, 첫 메시지로 자동 삽입
+    # 채팅방이 생성되자마자 캐릭터가 먼저 말을 겁니다.
+    if character.opening_message and character.opening_message.strip():
+        opening_msg = models.Message(
+            session_id=db_session.id,
+            role="assistant",
+            content=character.opening_message.strip(),
+            model_name="static",   # LLM 생성이 아닌 정적 메시지임을 표시
+        )
+        db.add(opening_msg)
+        db.commit()
+        db.refresh(db_session)   # messages 관계 갱신
+
     return db_session
 
-# --- 채팅방 목록 조회 ---
+
 @app.get("/chats/", response_model=list[schemas.ChatSession])
 def read_chat_sessions(skip: int = 0, limit: int = 100, db: Session = Depends(get_db)):
-    """전체 채팅방 목록을 반환합니다."""
-    sessions = db.query(models.ChatSession).offset(skip).limit(limit).all()
-    return sessions
+    return db.query(models.ChatSession).offset(skip).limit(limit).all()
 
-# --- 채팅방 상세 조회 (메시지 포함) ---
+
 @app.get("/chats/{session_id}", response_model=schemas.ChatSession)
 def read_chat_session(session_id: int, db: Session = Depends(get_db)):
-    """
-    특정 채팅방의 정보와 메시지 목록을 반환합니다.
-    Chat.jsx가 방에 입장할 때 이 API를 호출하여 이전 대화를 불러옵니다.
-    """
     session = db.query(models.ChatSession).filter(models.ChatSession.id == session_id).first()
     if not session:
         raise HTTPException(status_code=404, detail="Chat session not found")
@@ -185,83 +291,90 @@ def read_chat_session(session_id: int, db: Session = Depends(get_db)):
 
 
 # ============================================================================
-# 5. API 엔드포인트 - 메시지 (대화의 핵심)
+# 7. 메시지 전송 (핵심 엔드포인트) - 3-Tier 컨텍스트 조립
 # ============================================================================
 
-# --- 메시지 전송 (사용자 → AI 응답 생성) ---
 @app.post("/chats/{session_id}/messages", response_model=schemas.Message)
-def create_message(session_id: int, message: schemas.MessageCreate, db: Session = Depends(get_db)):
+async def create_message(
+    session_id: int,
+    message: schemas.MessageCreate,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+):
     """
-    사용자 메시지를 저장하고, AI 캐릭터의 응답을 생성하여 돌려줍니다.
+    사용자 메시지 저장 → 3-Tier 컨텍스트 조립 → AI 응답 생성 → 저장 → 반환.
+    응답 반환 후 백그라운드에서 요약 트리거 실행.
 
-    흐름:
-    1. 사용자 메시지 DB 저장
-    2. 캐릭터 정보로 시스템 프롬프트 조립 (build_system_prompt)
-    3. ChatEngine에 프롬프트 + 대화 기록 전달
-    4. AI 응답 DB 저장 및 반환
+    컨텍스트 조립:
+        Tier 2 (과거 요약) → Tier 1 (워킹 메모리) → 현재 입력
     """
-    # 세션 확인
     session = db.query(models.ChatSession).filter(models.ChatSession.id == session_id).first()
     if not session:
         raise HTTPException(status_code=404, detail="Chat session not found")
 
     # 1. 사용자 메시지 저장
-    user_msg = models.Message(
-        session_id=session_id,
-        role="user",
-        content=message.content
-    )
+    user_msg = models.Message(session_id=session_id, role="user", content=message.content)
     db.add(user_msg)
-    db.commit()  # ID 생성을 위해 커밋
+    db.commit()
 
-    # 2. 시스템 프롬프트 조립
-    # [핵심] 캐릭터의 개별 필드(성격, 과거, 관계 등)를 구조화된 프롬프트로 변환
-    system_prompt = build_system_prompt(session.character)
-    example_dialogue = session.character.example_dialogue  # Few-shot 예시
+    # 2. 시스템 프롬프트 조립 (assistant + user persona)
+    system_prompt = build_system_prompt(session.character, session.user_persona)
 
-    # 3. 대화 기록 가져오기
+    # 3. 이름 추출 (플레이스홀더 치환용)
+    assistant_name = session.character.name
+    user_name = session.user_persona.name if session.user_persona else "사용자"
+
+    # 4. Tier 2: 과거 에피소드 요약 수집
+    past_summaries_objs = (
+        db.query(models.ConversationSummary)
+        .filter_by(session_id=session_id)
+        .order_by(models.ConversationSummary.id)
+        .all()
+    )
+    past_summaries = [s.summary_text for s in past_summaries_objs]
+
+    # 5. Tier 1: 워킹 메모리 소스 (전체 메시지 전달 → engine 내부에서 토큰 기반 트런케이션)
     history = session.messages
 
-    # 4. AI 응답 생성
-    ai_response_content = chat_engine.generate_response(
+    # 6. AI 응답 생성 (비동기)
+    ai_content, elapsed_ms = await chat_engine.generate_response(
         system_prompt=system_prompt,
         history=history,
         user_input=message.content,
-        example_dialogue=example_dialogue,
+        past_summaries=past_summaries if past_summaries else None,
+        example_dialogue=session.character.example_dialogue,
+        assistant_name=assistant_name,
+        user_name=user_name,
     )
 
-    # 5. AI 메시지 저장
+    # 7. AI 메시지 저장 (generation_time_ms 포함)
     ai_msg = models.Message(
         session_id=session_id,
         role="assistant",
-        content=ai_response_content,
-        model_name=chat_engine.model_name,  # 어떤 모델이 생성했는지 기록
+        content=ai_content,
+        model_name=chat_engine.model_name,
+        generation_time_ms=elapsed_ms,
     )
     db.add(ai_msg)
     db.commit()
     db.refresh(ai_msg)
 
+    # 8. 백그라운드: 요약 트리거 (응답 반환 후 실행)
+    background_tasks.add_task(maybe_summarize, session_id)
+
     return ai_msg
 
 
 # ============================================================================
-# 6. API 엔드포인트 - 피드백 (RLHF 데이터 수집)
-# ============================================================================
-# [ML Research] 사용자의 좋아요/싫어요 데이터를 수집합니다.
-# 이 데이터는 나중에 모델 파인튜닝(RLHF)에 직접 활용됩니다.
+# 8. 피드백 엔드포인트 (RLHF 데이터 수집)
 # ============================================================================
 
 @app.post("/messages/{message_id}/feedback")
 def update_feedback(message_id: int, feedback: schemas.MessageFeedback, db: Session = Depends(get_db)):
-    """
-    특정 AI 메시지에 대한 피드백(좋아요/싫어요)을 저장합니다.
-    1: 좋아요, -1: 싫어요, 0: 취소
-    """
+    """AI 메시지에 좋아요(1) / 싫어요(-1) / 취소(0) 기록"""
     msg = db.query(models.Message).filter(models.Message.id == message_id).first()
     if not msg:
         raise HTTPException(status_code=404, detail="Message not found")
-
     msg.feedback_score = feedback.feedback_score
     db.commit()
-
     return {"status": "success", "message_id": message_id, "score": feedback.feedback_score}
